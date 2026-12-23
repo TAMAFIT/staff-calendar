@@ -397,7 +397,7 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
     if (op.kind === "create") {
       const serverEvent = await this.source.createEvent(op.input, { mutationId: op.id });
       const oldId = op.targetId;
-      const later = this.outbox.slice(1).filter((item) => item.targetId === oldId);
+      const later = this.outbox.filter((item) => item !== op && item.targetId === oldId);
       this.rewriteTargetId(oldId, serverEvent.id);
       const current = this.getEventCached(oldId);
       this.removeRecord(oldId);
@@ -411,7 +411,7 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
 
     if (op.kind === "update") {
       const serverEvent = await this.source.updateEvent(op.targetId, op.input, { mutationId: op.id });
-      const hasLater = this.outbox.slice(1).some((item) => item.targetId === op.targetId);
+      const hasLater = this.outbox.some((item) => item !== op && item.targetId === op.targetId);
       if (!hasLater) this.upsertRecord({ ...serverEvent, syncState: undefined });
       return;
     }

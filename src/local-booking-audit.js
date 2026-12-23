@@ -142,7 +142,23 @@ function bookingSummary(event) {
   return `<strong>${escapeHtml(time + until)}</strong><br>${escapeHtml(event.customerName || "名前なし")} / ${escapeHtml(trainer)}`;
 }
 
-function pendingOperations(outbox) {
+const SEND_LABELS = { create: "Googleに登録", update: "Googleの予約を変更", delete: "Googleの予約を削除" };
+
+export function operationPrompt(op, discard) {
+  const event = op.kind === "delete" ? op.before : { ...op.before, ...op.input };
+  const title = [event?.customerName || "名前なし", TRAINERS[event?.trainerId],
+    String(event?.startAt || "").slice(0, 16).replace("T", " "), String(event?.endAt || "").slice(11, 16)].join(" ");
+  const effect = {
+    create: "この端末の仮予約を取り除きます。",
+    update: "端末の表示を変更前に戻します。",
+    delete: "端末の表示を削除前に戻します。"
+  };
+  return discard
+    ? title + "\n\n" + effect[op.kind] + "Google側の予約は変更しません。すでにGoogleに反映された内容はそのままです。\nこの未同期操作だけを破棄しますか？"
+    : title + "\n\nこの1件だけを送信します。\n" + SEND_LABELS[op.kind] + "しますか？";
+}
+
+function pendingOperations(outbox, busy) {
   return outbox.map((entry, index) => {
     const op = entry || {};
     const kind = { create: "新規予約", update: "予約変更", delete: "予約削除" }[op.kind];
@@ -150,12 +166,20 @@ function pendingOperations(outbox) {
     const status = op.needsReview ? "要確認（自動再送停止）"
       : op.attempts > 0 ? "再送待ち" : "Google反映未確認";
     const last = op.lastAttemptAt ? new Date(op.lastAttemptAt) : null;
+    const earlier = outbox.slice(0, index).some(item => item?.targetId === op.targetId);
+    const later = outbox.slice(index + 1).some(item => item?.targetId === op.targetId);
+    const blocked = busy || !op.id || !op.targetId || !kind;
     return `<li class="booking-audit__item">
       <strong>${index + 1}. ${escapeHtml(kind || "操作不明")}</strong>　${status}
       ${op.kind === "update" && op.before ? `<p>変更前　${bookingSummary(op.before)}</p>` : ""}
       <p>${op.kind === "update" ? "変更後　" : ""}${bookingSummary(op.kind === "delete" ? op.before : booking)}</p>
       ${last && Number.isFinite(last.getTime()) ? `<p class="booking-audit__muted">最終試行：${attemptTime.format(last)}</p>` : ""}
       ${op.lastError ? `<p class="booking-audit__pending">エラー：${escapeHtml(op.lastError)}</p>` : ""}
+      <div class="booking-audit__actions">
+        <button type="button" class="booking-audit__button" data-action="send-pending" data-op="${escapeHtml(op.id)}" ${blocked || earlier ? "disabled" : ""}>${escapeHtml(SEND_LABELS[op.kind] || "送信")}</button>
+        <button type="button" class="booking-audit__button" data-action="discard-pending" data-op="${escapeHtml(op.id)}" ${blocked || later ? "disabled" : ""}>未同期操作を破棄</button>
+      </div>
+      ${earlier || later ? '<p class="booking-audit__muted">同じ予約は古い操作から送信、新しい操作から破棄できます。</p>' : ""}
     </li>`;
   }).join("");
 }
@@ -166,6 +190,9 @@ const STYLES = `<style>
 .booking-audit p{margin:5px 0}
 .booking-audit__muted{color:#5e6f65}
 .booking-audit__button{margin:11px 0 4px;padding:9px 16px;min-height:42px;border:1px solid #17814a;border-radius:8px;background:#fff;color:#086039;font-size:14px;font-weight:750}
+.booking-audit__actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+.booking-audit__actions button{flex:1 1 145px;min-height:44px;margin:0}
+.booking-audit__actions [data-action="discard-pending"]{background:white;border:1px solid #a04032;color:#923124}
 .booking-audit__button:disabled{opacity:.6}
 .booking-audit__operations summary{cursor:pointer;padding:12px 0;min-height:44px;box-sizing:border-box}
 .booking-audit__operations summary span{font-size:13px;text-decoration:underline}
@@ -207,16 +234,16 @@ export function renderBookingAuditPanel({ syncState = {}, expanded = false } = {
     ${snapshot.outbox.length ? `<div class="booking-audit__warning" role="status">
       <details class="booking-audit__operations" ${expanded ? "open" : ""}>
         <summary><strong>この端末の未同期操作：${snapshot.outbox.length}件</strong> <span class="show-details">詳細を見る</span><span class="hide-details">閉じる</span></summary>
-        <ol class="booking-audit__list">${pendingOperations(snapshot.outbox)}</ol>
+        <ol class="booking-audit__list">${pendingOperations(snapshot.outbox, syncState.busy)}</ol>
       </details>
       <p>${escapeHtml(snapshot.outbox[0]?.lastError || "Googleへの反映を確認できていない操作があります。")}</p>
-      <button class="booking-audit__button" type="button" data-action="retry-booking-sync" ${syncState.busy ? "disabled" : ""}>${syncState.busy ? "送信を確認中…" : "未同期予約をGoogleへ同期"}</button>
+      <button class="booking-audit__button" type="button" data-action="retry-booking-sync" ${syncState.busy ? "disabled" : ""}>${syncState.busy ? "送信を確認中…" : "未同期操作をまとめて送信"}</button>
       <p class="booking-audit__muted">先頭から順番に再送します。Googleに同じ担当者・時間帯の予約がある場合は安全のため停止します。</p>
     </div>` : `<p class="booking-audit__success">この端末の未同期操作：0件</p>`}
     ${syncState.message ? `<p class="${syncState.warning ? "booking-audit__warning" : "booking-audit__success"}" role="status">${escapeHtml(syncState.message)}</p>` : ""}
     ${stamp ? `<p class="booking-audit__muted">前回照合：${escapeHtml(stamp)}（Google側は最大約20秒のキャッシュがあり得ます）</p>` : ""}
     ${status}
-    <p class="booking-audit__muted">「Googleと照合する」は読み取り専用です。「未同期予約をGoogleへ同期」だけが予約を再送します。</p>
+    <p class="booking-audit__muted">「Googleと照合する」は読み取り専用です。各カードから1件ずつ送信・破棄できます。破棄してもGoogle側の予約は変わりません。</p>
     ${state.results.some((item) => item.pending) && !changed && state.phase !== "error"
       ? '<p class="booking-audit__warning">未同期予約を入れ直すと、後の自動再送で二重予約になる可能性があります。再登録する前に同期状態を確認してください。</p>' : ""}
   </section>`;
