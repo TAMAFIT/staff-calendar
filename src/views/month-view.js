@@ -1,3 +1,4 @@
+import { syncAttribute } from "../sync-health.js";
 import { MONTH_EVENT_LIMIT, TRAINERS } from "../config.js";
 import { renderRecentHistory } from "../history-ui.js";
 import {
@@ -26,7 +27,7 @@ function renderEventChip(event) {
   const displayName = Array.from(event.customerName.split(/[ 　]/)[0]).slice(0, 2).join("");
   const color = event.type === "trial" ? "amber" : trainer?.color || "neutral";
   return `
-    <span class="month-event month-event--${color}" title="${escapeAttribute(`${time} ${event.customerName}`)}">
+    <span class="month-event month-event--${color}" ${syncAttribute(event)} title="${escapeAttribute(`${time} ${event.customerName}`)}">
       <b>${escapeHtml(time)}</b><span>${escapeHtml(displayName)}</span>
     </span>
   `;
@@ -49,8 +50,8 @@ export function renderMonthView(anchorDate, events, history = []) {
     if (date.getDay() === 6) classes.push("is-saturday");
 
     return `
-      <button class="${classes.join(" ")}" type="button" data-action="open-day" data-date="${isoDate}" aria-label="${date.getMonth() + 1}月${date.getDate()}日、予約${dayEvents.length}件">
-        <span class="month-cell__date">${date.getDate()}</span>
+      <button class="${classes.join(" ")}" type="button" data-action="open-day" data-date="${isoDate}" aria-label="${date.getMonth() + 1}月${date.getDate()}日、予約${dayEvents.length}件${dayEvents.some(e => e.syncLabel) ? "、未同期あり" : ""}">
+        <span class="month-cell__date">${date.getDate()}${dayEvents.some(e => e.syncLabel) ? '<i class="sync-dot">!</i>' : ""}</span>
         <span class="month-cell__events">
           ${visibleEvents.map(renderEventChip).join("")}
           ${remaining > 0 ? `<span class="month-event-more">ほか${remaining}件</span>` : ""}

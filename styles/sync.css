@@ -71,3 +71,21 @@
   font-size: 12px !important;
   font-weight: 800;
 }
+
+/* Keep delivery and freshness visible even when the calendar is scrolled. */
+.sync-strip { display:flex; align-items:center; gap:6px; padding:6px 12px; background:#edf8f4; color:#145e4b; font-size:12px; line-height:1.4 }
+.sync-strip [role=status] { flex:1; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:2px 8px }
+.sync-strip strong::before { content:"●"; margin-right:6px; font-size:10px }
+.sync-strip small { font-size:11px; font-variant-numeric:tabular-nums }
+.sync-strip[data-level=info] { background:#eaf3ff; color:#174d7d }
+.sync-strip[data-level=warn] { background:#fff3d7; color:#7d4300 }
+.sync-strip[data-level=danger] { background:#ffebe8; color:#96251e }
+.sync-strip[data-level=danger] strong::before,.sync-strip[data-level=warn] strong::before { content:"⚠"; font-size:14px }
+.sync-strip button { color:inherit; font-weight:700; font-size:12px; padding:6px; min-height:40px; background:#ffffffb0; border:1px solid currentColor; border-radius:8px; flex:none }
+.booking-audit,.booking-audit__operations { scroll-margin-top:calc(185px + var(--safe-top,0px)) }
+[data-sync-flag] { --sync-accent:#b12720; outline:2px solid var(--sync-accent); outline-offset:-2px }
+[data-sync-flag="未同期"] { --sync-accent:#a45200 }
+.month-event[data-sync-flag] { outline-width:1px; outline-offset:-1px; border-left:3px solid var(--sync-accent) }
+.sync-label,.sync-dot { color:white; background:var(--sync-accent,#b12720); font-size:10px; font-weight:800; font-style:normal; line-height:1.5; border-radius:4px; padding:1px 4px; white-space:nowrap }
+.sync-dot { position:absolute; right:4px; top:6px; border-radius:50%; font-style:normal; line-height:16px; height:16px; width:16px; padding:0; text-align:center }
+.day-event[data-sync-flag] .day-event__badges { flex-wrap:wrap }

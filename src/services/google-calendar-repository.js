@@ -63,7 +63,25 @@ export class GoogleCalendarRepository extends CalendarRepository {
   constructor({ endpoint = GOOGLE_APPS_SCRIPT_URL, fetchImpl = (...args) => globalThis.fetch(...args) } = {}) {
     super();
     this.endpoint = endpoint;
-    this.fetchImpl = fetchImpl;
+    this.metrics = [];
+    this.fetchImpl = async (url, options) => {
+      const controller = new AbortController();
+      const started = Date.now();
+      const timer = setTimeout(() => controller.abort(), 30000);
+      const metric = { method: options.method, started, ok:false };
+      try {
+        const response = await fetchImpl(url, { ...options, signal: controller.signal });
+        metric.status = response.status;
+        if (!response.ok) return response;
+        const payload = await response.json();
+        metric.ok = payload?.status === "success";
+        return { ok:true, json: async () => payload };
+      } finally {
+        clearTimeout(timer);
+        metric.ms = Date.now() - started;
+        this.metrics = [...this.metrics.slice(-49), metric];
+      }
+    };
   }
 
   async get(action, params = {}) {
@@ -104,7 +122,8 @@ export class GoogleCalendarRepository extends CalendarRepository {
         }
         return ensureSuccess(await response.json(), { mutation: Boolean(data.mutationId) });
       } catch (error) {
-        if (error?.retryable === false) throw error;
+        if (error?.name === "AbortError") throw connectionError("Googleの応答が30秒以内に届きませんでした。", error);
+        if (error?.retryable === false || error?.code === "VERSION_CONFLICT" || error?.code === "REVIEW_REQUIRED") throw error;
         if (attempt + 1 < attempts) continue;
         if (error?.retryable) throw error;
         throw connectionError("Googleカレンダーに接続できませんでした。", error);
@@ -114,9 +133,10 @@ export class GoogleCalendarRepository extends CalendarRepository {
     throw connectionError("Googleカレンダーに接続できませんでした。");
   }
 
-  async listEvents(startDate, endDate) {
-    const response = await this.get("staffCalendarList", { startDate, endDate });
-    return (response.events || []).map(normalizeExplicitRecurringEvent);
+  async listEvents(startDate, endDate, { fresh = false } = {}) {
+    const response = await this.get("staffCalendarList", { startDate, endDate, fresh: fresh ? 1 : undefined });
+    if (!Array.isArray(response.events)) throw connectionError("予約一覧を確認できませんでした。");
+    return response.events.map(normalizeExplicitRecurringEvent);
   }
 
   async getEvent(id) {
@@ -133,8 +153,8 @@ export class GoogleCalendarRepository extends CalendarRepository {
     return (await this.createEventWithHistory(input, options)).event;
   }
 
-  async updateEventWithHistory(id, input, { mutationId = "" } = {}) {
-    const response = await this.post("staffCalendarUpdate", withMutationId({ id, event: input }, mutationId));
+  async updateEventWithHistory(id, input, { mutationId = "", expectedUpdated } = {}) {
+    const response = await this.post("staffCalendarUpdate", withMutationId({ id, event: input, expectedUpdated }, mutationId));
     return { event: response.event, history: response.history || null };
   }
 
@@ -142,8 +162,8 @@ export class GoogleCalendarRepository extends CalendarRepository {
     return (await this.updateEventWithHistory(id, input, options)).event;
   }
 
-  async deleteEventWithHistory(id, { mutationId = "" } = {}) {
-    const response = await this.post("staffCalendarDelete", withMutationId({ id }, mutationId));
+  async deleteEventWithHistory(id, { mutationId = "", expectedUpdated } = {}) {
+    const response = await this.post("staffCalendarDelete", withMutationId({ id, expectedUpdated }, mutationId));
     return { history: response.history || null };
   }
 

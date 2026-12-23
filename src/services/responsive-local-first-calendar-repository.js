@@ -104,6 +104,7 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
     this.hiddenHistoryIds = readStoredSet(this.storage, this.historyHiddenIdsKey);
     this.hiddenHistoryMutationIds = readStoredSet(this.storage, this.historyHiddenMutationIdsKey);
     this.hiddenHistorySemanticKeys = readStoredSet(this.storage, this.historyHiddenSemanticKeysKey);
+    this.readStatus = new Map();
     this.ensureHistoryIds();
     queueMicrotask(() => this.syncHistoryDeletes());
   }
@@ -152,30 +153,85 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
     this.persist();
   }
 
+  saveBookingState({ records, history, outbox }) {
+    // Commit the queue last. Restore previous values if local storage rejects a write.
+    const writes = [[this.recordsKey, records], [this.historyKey, history], [this.outboxKey, outbox]];
+    const undo = [];
+    try {
+      for (const [key, value] of writes) {
+        const previous = this.storage.getItem(key);
+        this.storage.setItem(key, JSON.stringify(value));
+        undo.push([key, previous]);
+      }
+    } catch {
+      this.storageError = true;
+      for (const [key, previous] of undo.reverse()) {
+        if (previous === null) this.storage.removeItem(key);
+        else this.storage.setItem(key, previous);
+      }
+      throw new Error("端末に保存できません。操作を中止しました。空き容量を確認してください。");
+    }
+    this.queueSnapshot = JSON.stringify(outbox);
+    this.storageError = false;
+  }
+
+  stageBooking(change) {
+    const previous = { records:this.records, history:this.history, outbox:this.outbox };
+    if (!this.queueUnchanged() || this.queueSnapshot !== JSON.stringify(this.outbox)) {
+      throw new Error("別の画面で未同期操作が変わりました。画面を更新してください。");
+    }
+    this.outbox = [...this.outbox];
+    this.staging = true;
+    try {
+      const result = change();
+      this.markNewestLocalHistory(result.mutationId);
+      this.saveBookingState(this);
+      return result;
+    } catch (error) {
+      Object.assign(this, previous);
+      throw error;
+    } finally {
+      this.staging = false;
+    }
+  }
+
   createEventOptimistic(input) {
-    const result = super.createEventOptimistic(input);
-    this.markNewestLocalHistory(result.mutationId);
-    return result;
+    return this.stageBooking(() => super.createEventOptimistic(input));
   }
 
   updateEventOptimistic(id, input) {
-    const result = super.updateEventOptimistic(id, input);
-    this.markNewestLocalHistory(result.mutationId);
-    return result;
+    return this.stageBooking(() => super.updateEventOptimistic(id, input));
   }
 
   deleteEventOptimistic(id) {
-    const result = super.deleteEventOptimistic(id);
-    this.markNewestLocalHistory(result.mutationId);
-    return result;
+    return this.stageBooking(() => super.deleteEventOptimistic(id));
   }
 
   async refreshOneRange(startDate, endDate) {
     const cached = this.getCachedEvents(startDate, endDate);
     if (cached.isFresh) return cached.events;
-    const events = await super.refreshEvents(startDate, endDate);
-    this.emitChange();
-    return events;
+    const key = startDate + ":" + endDate;
+    for (const [other, state] of this.readStatus) {
+      if (this.readStatus.size < 32) break;
+      if (other !== key && !state.reading) this.readStatus.delete(other);
+    }
+    const current = this.readStatus.get(key);
+    if (current?.reading) return current.request;
+    const started = this.now();
+    const state = { reading: started, error: false };
+    this.readStatus.set(key, state);
+    state.request = super.refreshEvents(startDate, endDate).then(events => {
+      this.emitChange();
+      return events;
+    }).catch(error => {
+      state.error = true;
+      throw error;
+    }).finally(() => {
+      state.duration = this.now() - started;
+      state.reading = 0;
+      delete state.request;
+    });
+    return state.request;
   }
 
   async prefetchCurrentAndNextMonth() {
@@ -354,22 +410,7 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
       records.sort((a, b) => a.startAt.localeCompare(b.startAt));
     }
     const history = this.history.filter(item => !(item.localOnly && item.mutationId === id));
-    // Commit the queue last. Restore previous values if local storage rejects a write.
-    const writes = [[this.recordsKey, records], [this.historyKey, history], [this.outboxKey, outbox]];
-    const undo = [];
-    try {
-      for (const [key, value] of writes) {
-        const previous = this.storage.getItem(key);
-        this.storage.setItem(key, JSON.stringify(value));
-        undo.push([key, previous]);
-      }
-    } catch {
-      for (const [key, previous] of undo.reverse()) {
-        if (previous === null) this.storage.removeItem(key);
-        else this.storage.setItem(key, previous);
-      }
-      throw new Error("端末に保存できません。破棄を中止しました。");
-    }
+    this.saveBookingState({ records, history, outbox });
     Object.assign(this, { records, history, outbox });
     this.emitChange();
   }
@@ -381,6 +422,10 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
 
   async syncNow({ manual = false, selected = null } = {}) {
     if (this.syncing) return { status: "busy", remaining: this.outbox.length };
+    if (this.storage && !this.queueUnchanged()) {
+      this.storageError = true;
+      return { status: "review", reason: "端末の保存内容が変わりました。別の画面を確認してください。", remaining:this.outbox.length };
+    }
     if (!this.outbox.length) {
       this.syncHistoryDeletes();
       return { status: "empty", remaining: 0 };
@@ -411,12 +456,17 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
         }
 
         try {
+          let recovered = null;
           // For retrying an uncertain create, read the live calendar first.
           // Never infer two different event IDs are the same reservation.
           if (op.kind === "create" && (manual || Number(op.attempts || 0) > 0 || op.needsReview)) {
             const date = String(op.input?.startAt || "").slice(0, 10);
             if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error("未同期予約の日付を確認できません。");
-            const remote = await this.source.listEvents(date, date);
+            const remote = await this.source.listEvents(date, date, { fresh:true });
+            const matches = remote.filter(event => op.id && event.creationId === op.id);
+            if (matches.length === 1 && matches[0].id && !matches[0].isRecurring) {
+              recovered = matches[0];
+            }
             const collisions = remote.filter((event) => (
               (
                 String(event.trainerId || "") === String(op.input?.trainerId || "")
@@ -429,7 +479,7 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
               && String(event.startAt || "") < String(op.input?.endAt || "")
               && String(op.input?.startAt || "") < String(event.endAt || "")
             ));
-            if (collisions.length) {
+            if (!recovered && (collisions.length || matches.length)) {
               op.needsReview = true;
               op.lastError = "Googleに同じ担当者・時間帯の別IDの予約があります。二重登録を避けるため送信を止めました。";
               op.lastAttemptAt = this.now();
@@ -446,8 +496,17 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
             op.nextAttemptAt = 0;
             this.persist();
           }
-          await this.syncOperation(op);
+          if (!this.queueUnchanged()) {
+            this.storageError = true;
+            status = "review";
+            reason = "端末の保存内容が変わったため、送信を止めました。";
+            break;
+          }
+          const confirmed = await this.syncOperation(op, recovered);
           this.outbox = this.outbox.filter(item => item !== op);
+          this.writeRevision++;
+          this.sentAt = this.now();
+          this.verification?.track(op, confirmed);
           succeeded += 1;
           this.persist();
           this.emitChange();
@@ -455,7 +514,7 @@ export class ResponsiveLocalFirstCalendarRepository extends LocalFirstCalendarRe
         } catch (error) {
           op.lastError = String(error?.message || "Googleへの同期に失敗しました。");
           op.lastAttemptAt = this.now();
-          if (selected) {
+          if (selected || error?.code === "VERSION_CONFLICT" || error?.code === "REVIEW_REQUIRED") {
             // Never roll back the selected booking or drain other cards on failure.
             op.needsReview = true;
             this.persist();

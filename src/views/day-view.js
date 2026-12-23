@@ -1,3 +1,4 @@
+import { syncAttribute, syncLabel } from "../sync-health.js";
 import { TRAINERS } from "../config.js";
 import { formatDayTitle, toISODate } from "../utils/date.js";
 import { escapeHtml } from "../utils/html.js";
@@ -15,14 +16,14 @@ function renderDayEvent(event) {
     : `data-action="edit-booking" data-id="${event.id}"`;
 
   return `
-    <button class="day-event day-event--${color}${isRecurring ? " is-readonly" : ""}" type="button" ${actionAttributes}>
+    <button class="day-event day-event--${color}${isRecurring ? " is-readonly" : ""}" type="button" ${syncAttribute(event)} ${actionAttributes}>
       <span class="day-event__time">
         <strong>${event.startAt.slice(11, 16)}</strong>
         <small>${event.endAt.slice(11, 16)}</small>
       </span>
       <span class="day-event__line" aria-hidden="true"></span>
       <span class="day-event__content">
-        <span class="day-event__badges">
+        <span class="day-event__badges">${syncLabel(event)}
           <small>${escapeHtml(trainer?.name || "指定なし")}</small>
           <small>${escapeHtml(type.name)}</small>
           ${isRecurring ? "<small>定期</small>" : ""}

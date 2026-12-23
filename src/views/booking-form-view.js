@@ -11,7 +11,7 @@ import { escapeAttribute, escapeHtml } from "../utils/html.js";
 import { renderAppShell } from "./app-shell.js";
 
 export function renderBookingForm({ event = null, defaultDate, defaultTrainerId = "tamai" }) {
-  const isEditing = Boolean(event);
+  const isEditing = Boolean(event?.id);
   const startParts = event ? dateTimeToParts(event.startAt) : { date: defaultDate, time: "10:00" };
   const type = event?.type || "member";
   const selectedTrainerId = event ? event.trainerId : defaultTrainerId;
@@ -25,7 +25,7 @@ export function renderBookingForm({ event = null, defaultDate, defaultTrainerId 
         <p>保存するとすぐ画面に反映され、Googleカレンダーとの同期は裏側で行われます。</p>
       </div>
 
-      <form class="booking-form" id="bookingForm" data-event-id="${escapeAttribute(event?.id || "")}">
+      <form class="booking-form" id="bookingForm" data-version="${escapeAttribute(event?.lastUpdated || "")}" data-event-id="${escapeAttribute(event?.id || "")}">
         <div class="field field--full">
           <label for="customerName">お客様名・予定名</label>
           <input id="customerName" name="customerName" type="text" value="${escapeAttribute(event?.customerName || "")}" placeholder="例：山田 花子" autocomplete="off" required>
