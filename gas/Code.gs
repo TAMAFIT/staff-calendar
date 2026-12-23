@@ -30,7 +30,7 @@ function doGet(e) {
   try {
     const params = e && e.parameter ? e.parameter : {};
     const action = String(params.action || "");
-    if (action === "staffCalendarList") return staffResponse_({ status: "success", events: staffListEvents_(params.startDate, params.endDate) });
+    if (action === "staffCalendarList") return staffResponse_({ status: "success", events: staffListEvents_(params.startDate, params.endDate, params.fresh === "1") });
     if (action === "staffCalendarGet") return staffResponse_({ status: "success", event: staffGetEvent_(params.id) });
     if (action === "staffCalendarHistory") return staffResponse_({ status: "success", entries: staffListAudit_(params.limit) });
     if (action === "staffCalendarAuditSetup") return staffResponse_({ status: "success", historyReady: initializeStaffCalendarAudit() });
@@ -53,7 +53,7 @@ function doPost(e) {
     if (action === "staffCalendarUpdate") {
       return staffResponse_(staffWithLock_(function() {
         return staffRunMutationOnce_(data.mutationId, function() {
-          const result = staffUpdateEvent_(data.id, data.event || {}, data.operatorId, data.mutationId);
+          const result = staffUpdateEvent_(data.id, data.event || {}, data.operatorId, data.mutationId, data.expectedUpdated);
           return { status: "success", event: result.event, history: result.history };
         });
       }));
@@ -61,7 +61,7 @@ function doPost(e) {
     if (action === "staffCalendarDelete") {
       return staffResponse_(staffWithLock_(function() {
         return staffRunMutationOnce_(data.mutationId, function() {
-          return { status: "success", history: staffDeleteEvent_(data.id, data.operatorId, data.mutationId) };
+          return { status: "success", history: staffDeleteEvent_(data.id, data.operatorId, data.mutationId, data.expectedUpdated) };
         });
       }));
     }
@@ -75,13 +75,13 @@ function doPost(e) {
   } catch (error) { return staffErrorResponse_(error); }
 }
 
-function staffListEvents_(startDate, endDate) {
+function staffListEvents_(startDate, endDate, fresh) {
   const start = staffDayStart_(startDate);
   const end = staffDayAfter_(endDate);
   if (end.getTime() <= start.getTime()) throw new Error("期間を確認してください。");
   const cache = CacheService.getScriptCache();
   const cacheKey = ["list", staffCacheVersion_(), startDate, endDate].join(":");
-  const cached = cache.get(cacheKey);
+  const cached = fresh ? null : cache.get(cacheKey);
   if (cached) {
     try { return JSON.parse(cached); } catch (error) { cache.remove(cacheKey); }
   }
@@ -100,42 +100,67 @@ function staffGetEvent_(id) {
 
 function staffCreateEvent_(input, operatorId, mutationId) {
   const reservation = staffNormalizeInput_(input);
-  staffEnsureNoConflict_(reservation, "");
-  const event = staffCalendar_().createEvent(staffTitle_(reservation), staffParseDateTime_(reservation.startAt), staffParseDateTime_(reservation.endAt));
-  staffWriteMetadata_(event, reservation);
+  const calendar = staffCalendar_();
+  const start = staffParseDateTime_(reservation.startAt);
+  const end = staffParseDateTime_(reservation.endAt);
+  const existing = calendar.getEvents(start, end);
+  const matching = mutationId ? existing.filter(function(item) {
+    return staffReadMetadata_(item.getDescription()).creationId === mutationId;
+  }) : [];
+  if (matching.length > 1 || (matching.length && matching[0].isRecurringEvent())) {
+    throw staffReviewError_("操作IDが重複しています。Googleの予約を確認してください。");
+  }
+  if (matching.length) return { event: staffSerializeEvent_(matching[0]), history: null };
+  staffEnsureNoConflict_(reservation, "", existing);
+  const event = calendar.createEvent(staffTitle_(reservation), start, end, {
+    description: staffDescription_(reservation, mutationId)
+  });
+  staffBumpCacheVersion_();
   const created = staffSerializeEvent_(event);
   const history = staffWriteAudit_("作成", null, created, staffOperatorName_(operatorId), mutationId);
   staffStoreSnapshot_(created);
-  staffBumpCacheVersion_();
   return { event: created, history: history };
 }
 
-function staffUpdateEvent_(id, input, operatorId, mutationId) {
+function staffReviewError_(message, code) {
+  const error = new Error(message);
+  error.staffCode = code || "REVIEW_REQUIRED";
+  return error;
+}
+function staffCheckVersion_(event, expected) {
+  if (expected != null && Number(expected) !== Number(event.lastUpdated)) {
+    throw staffReviewError_("別の変更が反映されています。上書きせずGoogle側の内容を確認してください。", "VERSION_CONFLICT");
+  }
+}
+
+function staffUpdateEvent_(id, input, operatorId, mutationId, expectedUpdated) {
   if (!id) throw new Error("予約IDがありません。");
   const event = staffCalendar_().getEventById(String(id));
   if (!event) throw new Error("予約が見つかりませんでした。");
   const before = staffSerializeEvent_(event);
+  staffCheckVersion_(before, expectedUpdated);
   const reservation = staffNormalizeInput_(input);
   staffEnsureNoConflict_(reservation, event.getId());
   event.setTitle(staffTitle_(reservation));
   event.setTime(staffParseDateTime_(reservation.startAt), staffParseDateTime_(reservation.endAt));
-  staffWriteMetadata_(event, reservation);
+  event.setDescription(staffDescription_(reservation, before.creationId));
+  staffBumpCacheVersion_();
   const updated = staffSerializeEvent_(event);
   const history = staffWriteAudit_("変更", before, updated, staffOperatorName_(operatorId), mutationId);
   staffStoreSnapshot_(updated);
-  staffBumpCacheVersion_();
   return { event: updated, history: history };
 }
 
-function staffDeleteEvent_(id, operatorId, mutationId) {
+function staffDeleteEvent_(id, operatorId, mutationId, expectedUpdated) {
   if (!id) throw new Error("予約IDがありません。");
   const event = staffCalendar_().getEventById(String(id));
   if (!event) throw new Error("予約が見つかりませんでした。");
   const deleted = staffSerializeEvent_(event);
+  staffCheckVersion_(deleted, expectedUpdated);
   event.deleteEvent();
+  staffBumpCacheVersion_();
   const history = staffWriteAudit_("削除", deleted, null, staffOperatorName_(operatorId), mutationId);
   staffDeleteSnapshot_(deleted.id);
-  staffBumpCacheVersion_();
   return history;
 }
 
@@ -159,11 +184,11 @@ function staffNormalizeInput_(input) {
   return { customerName: customerName, trainerId: trainerId, startAt: staffFormatDateTime_(start), endAt: staffFormatDateTime_(end), duration: duration, type: type, notes: notes };
 }
 
-function staffEnsureNoConflict_(reservation, excludedEventId) {
+function staffEnsureNoConflict_(reservation, excludedEventId, existing) {
   if (!reservation.trainerId) return;
   const start = staffParseDateTime_(reservation.startAt);
   const end = staffParseDateTime_(reservation.endAt);
-  const events = staffCalendar_().getEvents(staffDayStart_(reservation.startAt.slice(0, 10)), staffDayAfter_(reservation.startAt.slice(0, 10)));
+  const events = existing || staffCalendar_().getEvents(start, end);
   const conflict = events.some(function(event) {
     if (event.getId() === excludedEventId) return false;
     const existing = staffSerializeEvent_(event);
@@ -188,14 +213,16 @@ function staffSerializeEvent_(event) {
     status: "confirmed",
     source: "google-calendar",
     isManaged: Boolean(metadata.version),
+    creationId: metadata.creationId || "",
     isRecurring: event.isRecurringEvent(),
     lastUpdated: event.getLastUpdated().getTime()
   };
 }
 
-function staffWriteMetadata_(event, reservation) {
+function staffDescription_(reservation, creationId) {
   const metadata = { version: 1, customerName: reservation.customerName, trainerId: reservation.trainerId, type: reservation.type, notes: reservation.notes };
-  event.setDescription((reservation.notes || "") + STAFF_META_MARKER + JSON.stringify(metadata));
+  if (creationId) metadata.creationId = creationId;
+  return (reservation.notes || "") + STAFF_META_MARKER + JSON.stringify(metadata);
 }
 function staffReadMetadata_(description) {
   const value = String(description || "");
@@ -296,6 +323,7 @@ function staffWriteAudit_(action, before, after, source, mutationId) {
       source: staffAuditText_(source || "スタッフカレンダー", 100),
       id: staffAuditText_(current.id, 300),
       customerName: staffAuditText_(current.customerName, 300),
+      trainerId: current.trainerId || "", type: current.type || "", duration: Number(current.duration || 0),
       trainerName: STAFF_TRAINERS[current.trainerId] || "指定なし",
       startAt: staffAuditText_(current.startAt, 40),
       endAt: staffAuditText_(current.endAt, 40),
@@ -339,23 +367,34 @@ function staffTrimSnapshots_(properties) {
 
 function staffReconcileDirectChanges_(events, startDate, endDate) {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(2000)) return;
+  if (!lock.tryLock(150)) return;
   try {
     const properties = PropertiesService.getScriptProperties();
-    const initializedAt = Number(properties.getProperty(STAFF_SNAPSHOT_INITIALIZED_KEY) || 0);
+    // Reconcile against one snapshot of the property store, then write only changes.
+    const all = properties.getProperties();
+    const initializedAt = Number(all[STAFF_SNAPSHOT_INITIALIZED_KEY] || 0);
+    const snapshotKeys = staffSnapshotKeys_({ getKeys: function() { return Object.keys(all); } });
+    const snapshots = {};
+    const changes = {};
+    snapshotKeys.forEach(function(key) {
+      try { snapshots[key] = JSON.parse(all[key]); } catch (ignore) { snapshots[key] = null; }
+    });
     const currentById = {};
     events.forEach(function(event) {
       currentById[event.id] = true;
       if (event.isRecurring) { staffDeleteSnapshot_(event.id, properties); return; }
       const key = staffSnapshotKey_(event.id);
-      const previous = staffReadSnapshot_(properties, key);
+      const previous = snapshots[key];
       if (previous && staffSnapshotFingerprint_(previous) !== staffSnapshotFingerprint_(event)) staffWriteAudit_("変更", previous, event, "Googleカレンダー直接操作", "");
       else if (!previous && initializedAt && Number(event.lastUpdated || 0) >= initializedAt) staffWriteAudit_("作成", null, event, "Googleカレンダー直接操作", "");
-      staffStoreSnapshot_(event, properties);
+      if (!previous || previous.lastUpdated !== event.lastUpdated ||
+          staffSnapshotFingerprint_(previous) !== staffSnapshotFingerprint_(event)) {
+        changes[key] = JSON.stringify(staffSnapshotRecord_(event));
+      }
     });
     if (initializedAt) {
-      staffSnapshotKeys_(properties).forEach(function(key) {
-        const previous = staffReadSnapshot_(properties, key);
+      snapshotKeys.forEach(function(key) {
+        const previous = snapshots[key];
         if (!previous || currentById[previous.id]) return;
         const previousDate = String(previous.startAt || "").slice(0, 10);
         if (previousDate < startDate || previousDate > endDate) return;
@@ -367,7 +406,9 @@ function staffReconcileDirectChanges_(events, startDate, endDate) {
         staffStoreSnapshot_(moved, properties);
       });
     } else properties.setProperty(STAFF_SNAPSHOT_INITIALIZED_KEY, String(Date.now()));
-    staffTrimSnapshots_(properties);
+    const keys = Object.keys(changes);
+    if (keys.length) properties.setProperties(changes, false);
+    if (snapshotKeys.length + keys.length > STAFF_SNAPSHOT_MAX_ENTRIES) staffTrimSnapshots_(properties);
   } catch (error) { console.error("Googleカレンダー直接操作の確認に失敗しました", error); }
   finally { lock.releaseLock(); }
 }
@@ -408,4 +449,4 @@ function staffDeleteAudit_(historyIds) {
 }
 function staffAuditSummary_(event) { return [event.customerName, STAFF_TRAINERS[event.trainerId] || "指定なし", event.startAt + "〜" + event.endAt, STAFF_TYPES[event.type] || event.type, event.notes || ""].join(" / "); }
 function staffResponse_(payload) { return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(ContentService.MimeType.JSON); }
-function staffErrorResponse_(error) { console.error(error); return staffResponse_({ status: "error", message: error && error.message ? error.message : String(error) }); }
+function staffErrorResponse_(error) { console.error(error); return staffResponse_({ status: "error", code: error && error.staffCode, message: error && error.message ? error.message : String(error) }); }

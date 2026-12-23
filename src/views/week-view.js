@@ -1,3 +1,4 @@
+import { syncAttribute, syncLabel } from "../sync-health.js";
 import { TRAINERS } from "../config.js";
 import { renderRecentHistory } from "../history-ui.js";
 import { formatShortDay, formatWeekRange, getWeekDays, isToday, toISODate } from "../utils/date.js";
@@ -17,10 +18,10 @@ function renderWeekEvent(event) {
   const trainer = TRAINERS.find((item) => item.id === event.trainerId);
   const color = event.type === "trial" ? "amber" : trainer?.color || "neutral";
   return `
-    <div class="week-event week-event--${color}">
+    <div class="week-event week-event--${color}" ${syncAttribute(event)}>
       <time>${event.startAt.slice(11, 16)}</time>
       <span class="week-event__main">
-        <strong>${escapeHtml(event.customerName)}</strong>
+        ${syncLabel(event)}<strong>${escapeHtml(event.customerName)}</strong>
         <small>${escapeHtml(trainer?.name || "指定なし")}・${event.duration}分</small>
       </span>
     </div>

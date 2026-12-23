@@ -89,7 +89,7 @@ function ensureToast() {
 
 export function showCompletionFeedback(kind) {
   const toast = ensureToast();
-  toast.textContent = completionMessage(kind);
+  toast.textContent = document.querySelector("[data-health]") ? "端末に保存しました" : completionMessage(kind);
   clearTimeout(hideTimer);
   requestAnimationFrame(() => toast.classList.add("is-visible"));
   hideTimer = setTimeout(() => toast.classList.remove("is-visible"), TOAST_VISIBLE_MS);

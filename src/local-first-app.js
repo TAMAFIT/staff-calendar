@@ -1,3 +1,6 @@
+import { WriteVerification } from "./services/write-verification.js";
+import { healthMarkup, flagEvents } from "./sync-health.js";
+import { normalizeCalendarReadRange } from "./services/responsive-local-first-calendar-repository.js";
 import { parseRoute, navigate } from "./router.js";
 import {
   OPERATORS,
@@ -32,8 +35,20 @@ import { renderWeekView } from "./views/week-view.js";
 
 const app = document.getElementById("app");
 const repository = createCalendarRepository();
+const verification = new WriteVerification(repository.source, localStorage,
+  "tamafit_staff_calendar_local_first_v1:readback", scheduleLocalRender);
+repository.verification = verification;
+let verifyTimer;
+function scheduleVerification() {
+  if (verifyTimer || !verification.items.size || !navigator.onLine || document.hidden) return;
+  verifyTimer = setTimeout(() => {
+    verifyTimer = null;
+    if (navigator.onLine && !document.hidden) verification.check();
+  }, 6000);
+}
 const pwaInstallDialog = document.getElementById("pwaInstallDialog");
 let lastCalendarHash = "";
+let restoreDraft = null;
 let renderScheduled = false;
 let historyOrganizeMode = false;
 let historyRefreshInFlight = false;
@@ -146,21 +161,51 @@ function getReturnLocation(fallbackDate = new Date()) {
 
 function auditMarkup() {
   const expanded = app.querySelector(".booking-audit__operations")?.open;
-  return renderBookingAuditPanel({ syncState: syncPanelState, expanded });
+  return renderBookingAuditPanel({ syncState: syncPanelState, expanded, checks:[...verification.items.values()] });
+}
+
+function visibleRange() {
+  const config = calendarRouteConfig(parseRoute());
+  return config && normalizeCalendarReadRange(config.startDate, config.endDate);
+}
+
+function paintHealth() {
+  const host = app.querySelector("[data-health]");
+  if (!host) return;
+  const range = visibleRange();
+  if (!range) return;
+  const { startDate, endDate } = range;
+  const read = repository.readStatus?.get(startDate + ":" + endDate) || {};
+  const fetchedAt = repository.lastFetch?.(startDate, endDate) || 0;
+  const markup = healthMarkup({
+    queue: repository.outbox || [], online: navigator.onLine !== false,
+    storageError: repository.storageError || verification.failed, checks:[...verification.items.values()], fetchedAt, reading: read.reading,
+    error: read.error, sending: repository.syncing, sentAt: repository.sentAt
+  });
+  if (host.dataset.last !== markup) {
+    host.innerHTML = markup;
+    host.dataset.last = markup;
+  }
+}
+
+function refreshVisible() {
+  const range = visibleRange();
+  if (!range || document.hidden || !navigator.onLine || !app.querySelector("[data-health]")) return;
+  repository.refreshEvents(range.startDate, range.endDate).catch(() => {}).finally(paintHealth);
+  paintHealth();
 }
 
 function renderCalendar(config) {
   const cached = repository.getCachedEvents(config.startDate, config.endDate);
   const history = repository.getCachedHistory?.() || [];
-  app.innerHTML = config.render(cached.events, history).replace("</main>", () => `${auditMarkup()}</main>`);
+  app.innerHTML = config.render(flagEvents(cached.events, repository.outbox || [], verification.items), history)
+    .replace("</header>", '<div data-health></div></header>').replace("</main>", () => `${auditMarkup()}</main>`);
   if (config.view) saveLastView(config.view);
   syncInstallBanner();
 
-  if (!cached.isFresh) {
-    repository.refreshEvents(config.startDate, config.endDate).catch(() => {
-      // Reads never block the operator. The last local snapshot remains visible.
-    });
-  }
+  const range = visibleRange();
+  if (range && !repository.getCachedEvents(range.startDate, range.endDate).isFresh) refreshVisible();
+  paintHealth();
 }
 
 function refreshAuditPanel() {
@@ -205,9 +250,14 @@ function renderRoute() {
   if (route.name === "booking-new") {
     const date = currentDateForRoute(route);
     app.innerHTML = renderBookingForm({
+      event: restoreDraft,
       defaultDate: toISODate(date),
       defaultTrainerId: getOperatorProfile()?.trainerId ?? "tamai"
     });
+    if (restoreDraft) {
+      restoreDraft = null;
+      showFormMessage("履歴から下書きを作成しました。日時・担当・重複の有無を確認してから登録してください。");
+    }
     syncBookingTypeField();
     return;
   }
@@ -372,6 +422,41 @@ async function handleAction(button) {
   const action = button.dataset.action;
   const route = parseRoute();
 
+  if (action === "recheck-write") {
+    if (verification.busy) return;
+    button.disabled = true;
+    button.textContent = "確認中…";
+    try { await verification.check(true); } finally { refreshAuditPanel(); }
+    return;
+  }
+  if (action === "acknowledge-write") {
+    if (window.confirm("Google側の予約を確認しましたか？ この通知だけを消します。予約は変更しません。")) {
+      verification.dismiss(button.dataset.id);
+    }
+    return;
+  }
+  if (action === "export-pending") {
+    if (!repository.outbox.length || !window.confirm("予約名やメモを含む未同期操作をこの端末に保存します。ファイルを安全に保管してください。")) return;
+    const data = { version:1, exportedAt:new Date().toISOString(), operations:repository.outbox };
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type:"application/json"}));
+    link.download = "staff-pending-" + Date.now() + ".json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+    return;
+  }
+  if (action === "sync-details") {
+    const details = app.querySelector(".booking-audit__operations");
+    if (details && !app.querySelector("[data-readback-issue]")) {
+      details.open = true;
+      details.querySelector("summary").focus({ preventScroll:true });
+      details.scrollIntoView({ block:"start" });
+    } else {
+      app.querySelector("[data-booking-audit]")?.scrollIntoView({ block:"start" });
+    }
+    return;
+  }
+  if (action === "refresh-visible") return refreshVisible();
   if (action === "previous-month" || action === "next-month") {
     navigate(`month/${monthRouteValue(addMonths(parseMonthRoute(route.month), action === "previous-month" ? -1 : 1))}`);
     return;
@@ -395,6 +480,20 @@ async function handleAction(button) {
   if (action === "open-day") {
     lastCalendarHash = window.location.hash;
     navigate(`day/${button.dataset.date}`);
+    return;
+  }
+  if (action === "restore-draft") {
+    const entry = repository.getCachedHistory().find(item => item.historyId === button.dataset.historyId);
+    if (!entry || entry.action !== "削除" || entry.localOnly) return;
+    const existing = await repository.source.getEvent(entry.id).catch(error => {
+      if (error.message === "予約が見つかりませんでした。") return null;
+      throw error;
+    });
+    if (parseRoute().name !== "history") return;
+    if (existing) return window.alert("Googleにこの予約が残っています。登録を中止しました。");
+    const { startAt, duration, trainerId, type, customerName, notes } = entry;
+    restoreDraft = { startAt, duration, trainerId, type, customerName, notes };
+    navigate(`booking/new?date=${startAt.slice(0, 10)}`);
     return;
   }
   if (action === "new-booking") {
@@ -539,8 +638,15 @@ async function handleAction(button) {
   if (action === "delete-booking") {
     const event = repository.getEventCached?.(button.dataset.id);
     if (!event) return;
+    assertFormVersion(button.closest("form"), event.id);
     repository.deleteEventOptimistic(event.id);
     navigate(`day/${event.startAt.slice(0, 10)}`);
+  }
+}
+
+function assertFormVersion(form, id) {
+  if (form?.dataset.version && String(repository.getEventCached(id)?.lastUpdated) !== form.dataset.version) {
+    throw new Error("編集中に予約が変更されました。最新の内容を開き直してください。");
   }
 }
 
@@ -574,7 +680,7 @@ function handleBookingSubmit(form) {
     return;
   }
 
-  if (eventId) repository.updateEventOptimistic(eventId, input);
+  if (eventId) { assertFormVersion(form, eventId); repository.updateEventOptimistic(eventId, input); }
   else repository.createEventOptimistic(input);
   navigate(`day/${date}`);
 }
@@ -622,7 +728,7 @@ async function installApp() {
 
 app.addEventListener("click", (event) => {
   const button = event.target.closest("[data-action]");
-  if (button) handleAction(button).catch(() => {});
+  if (button) handleAction(button).catch(error => window.alert(error.message || "操作できませんでした。"));
 });
 app.addEventListener("submit", (event) => {
   if (event.target.id !== "bookingForm") return;
@@ -635,7 +741,11 @@ app.addEventListener("change", (event) => {
 });
 
 window.addEventListener("hashchange", renderRoute);
+window.addEventListener("offline", paintHealth);
+setInterval(() => { if (!document.hidden) paintHealth(); }, 1000);
+setInterval(refreshVisible, 120000);
 window.addEventListener("online", () => {
+  paintHealth();
   repository.syncNow?.();
   repository.syncHistoryDeletes?.();
   repository.refreshHistory?.().then(scheduleLocalRender).catch(() => {});
@@ -672,7 +782,14 @@ pwaInstallDialog?.addEventListener("click", (event) => {
 });
 
 repository.onSyncFailure?.(showSyncFailure);
-repository.onChange?.(scheduleLocalRender);
+repository.onChange?.(() => {
+  scheduleLocalRender();
+  scheduleVerification();
+});
+window.addEventListener("online", scheduleVerification);
+document.addEventListener("visibilitychange", scheduleVerification);
+setInterval(scheduleVerification, 120000);
+scheduleVerification();
 
 if ("serviceWorker" in navigator && window.location.protocol !== "file:") {
   window.addEventListener("load", () => navigator.serviceWorker.register("./service-worker.js"));

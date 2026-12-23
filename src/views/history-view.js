@@ -64,6 +64,9 @@ function renderEntry(entry, { organizing = false } = {}) {
             <strong>${escapeHtml(entry.beforeSummary)}</strong>
           </div>
         ` : ""}
+        ${entry.action === "削除" && !entry.localOnly && entry.type && entry.duration && historyId ? `
+          <button class="button" type="button" data-action="restore-draft" data-history-id="${escapeAttribute(historyId)}">削除前の内容で予約を作成</button>
+        ` : ""}
         ${manageable ? `
           <button class="history-entry__delete" type="button" data-action="delete-history-one" data-history-id="${escapeAttribute(historyId)}">この記録を削除</button>
         ` : ""}

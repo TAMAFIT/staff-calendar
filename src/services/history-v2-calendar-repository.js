@@ -264,15 +264,22 @@ export class HistoryV2CalendarRepository extends ResponsiveLocalFirstCalendarRep
     }
   }
 
-  async syncOperation(op) {
+  bindNext(op, event) {
+    const next = this.outbox.find(item => item !== op && item.targetId === event.id);
+    if (next) next.before = { ...event };
+  }
+
+  async syncOperation(op, recovered = null) {
     if (op.kind === "create") {
-      const result = typeof this.source.createEventWithHistory === "function"
+      const result = recovered ? { event: recovered } : typeof this.source.createEventWithHistory === "function"
         ? await this.source.createEventWithHistory(op.input, { mutationId: op.id })
         : { event: await this.source.createEvent(op.input, { mutationId: op.id }), history: null };
       const serverEvent = result.event;
       const oldId = op.targetId;
       const later = this.outbox.filter((item) => item !== op && item.targetId === oldId);
+      if (!serverEvent?.id) throw new Error("Googleの予約IDを確認できません。");
       this.rewriteTargetId(oldId, serverEvent.id);
+      this.bindNext(op, serverEvent);
       const current = this.getEventCached(oldId);
       this.removeRecord(oldId);
       if (!later.some((item) => item.kind === "delete")) {
@@ -281,22 +288,24 @@ export class HistoryV2CalendarRepository extends ResponsiveLocalFirstCalendarRep
           : { ...serverEvent, syncState: undefined });
       }
       this.promoteMutationHistory(op.id, result.history);
-      return;
+      return result.event;
     }
 
     if (op.kind === "update") {
       const result = typeof this.source.updateEventWithHistory === "function"
-        ? await this.source.updateEventWithHistory(op.targetId, op.input, { mutationId: op.id })
+        ? await this.source.updateEventWithHistory(op.targetId, op.input, { mutationId: op.id, expectedUpdated: op.before?.lastUpdated })
         : { event: await this.source.updateEvent(op.targetId, op.input, { mutationId: op.id }), history: null };
+      if (result.event?.id !== op.targetId) throw new Error("Googleの変更結果を確認できません。");
+      this.bindNext(op, result.event);
       const hasLater = this.outbox.some((item) => item !== op && item.targetId === op.targetId);
       if (!hasLater) this.upsertRecord({ ...result.event, syncState: undefined });
       this.promoteMutationHistory(op.id, result.history);
-      return;
+      return result.event;
     }
 
     if (op.kind === "delete") {
       const result = typeof this.source.deleteEventWithHistory === "function"
-        ? await this.source.deleteEventWithHistory(op.targetId, { mutationId: op.id })
+        ? await this.source.deleteEventWithHistory(op.targetId, { mutationId: op.id, expectedUpdated: op.before?.lastUpdated })
         : (await this.source.deleteEvent(op.targetId, { mutationId: op.id }), { history: null });
       this.promoteMutationHistory(op.id, result.history);
     }

@@ -6,8 +6,8 @@ const source = fs.readFileSync(new URL("../gas/Code.gs", import.meta.url), "utf8
 
 test("GAS mutation handlers pass mutationId into canonical audit writes", () => {
   assert.match(source, /staffCreateEvent_\(data\.event \|\| \{\}, data\.operatorId, data\.mutationId\)/);
-  assert.match(source, /staffUpdateEvent_\(data\.id, data\.event \|\| \{\}, data\.operatorId, data\.mutationId\)/);
-  assert.match(source, /staffDeleteEvent_\(data\.id, data\.operatorId, data\.mutationId\)/);
+  assert.match(source, /staffUpdateEvent_\(data\.id, data\.event \|\| \{\}, data\.operatorId, data\.mutationId, data\.expectedUpdated\)/);
+  assert.match(source, /staffDeleteEvent_\(data\.id, data\.operatorId, data\.mutationId, data\.expectedUpdated\)/);
   assert.match(source, /mutationId:\s*staffAuditText_\(mutationId, 220\)/);
 });
 

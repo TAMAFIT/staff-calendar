@@ -208,7 +208,7 @@ const STYLES = `<style>
 .booking-audit__success{font-weight:750;color:#0e6e41}
 </style>`;
 
-export function renderBookingAuditPanel({ syncState = {}, expanded = false } = {}) {
+export function renderBookingAuditPanel({ syncState = {}, expanded = false, checks = [] } = {}) {
   let snapshot;
   try { snapshot = currentSnapshot(); } catch (error) {
     return `<section class="booking-audit" data-booking-audit>${STYLES}<h2>端末とGoogleの予約照合（試験機能）</h2><p class="booking-audit__error">${escapeHtml(error.message || "端末の保存データを読み取れません。")}</p></section>`;
@@ -229,12 +229,21 @@ export function renderBookingAuditPanel({ syncState = {}, expanded = false } = {
   return `<section class="booking-audit" data-booking-audit aria-label="Googleとの予約照合">
     ${STYLES}
     <h2>端末とGoogleの予約照合（試験機能）</h2>
+    ${checks.some(item => item.issue) ? `<div class="booking-audit__error" data-readback-issue>
+      <strong>送信後の確認が必要です。再入力の前にGoogle側を確認してください。</strong>
+      ${checks.filter(item => item.issue).map(item => `<div class="booking-audit__item">
+        ${bookingSummary(item)}<p>${escapeHtml(item.issue)}</p>
+        <button type="button" class="booking-audit__button" data-action="acknowledge-write" data-id="${escapeHtml(item.id)}">確認済みにする</button>
+      </div>`).join("")}
+      <button type="button" class="booking-audit__button" data-action="recheck-write">反映を再確認</button>
+    </div>` : ""}
     <p class="booking-audit__muted">このスマホに保存されている予約 ${snapshot.records.length} 件をGoogleカレンダーの実データと比較します。他のスタッフのスマホも、それぞれ照合してください。</p>
     <button class="booking-audit__button" type="button" data-action="run-booking-audit" ${state.phase === "checking" ? "disabled" : ""}>Googleと照合する</button>
     ${snapshot.outbox.length ? `<div class="booking-audit__warning" role="status">
       <details class="booking-audit__operations" ${expanded ? "open" : ""}>
         <summary><strong>この端末の未同期操作：${snapshot.outbox.length}件</strong> <span class="show-details">詳細を見る</span><span class="hide-details">閉じる</span></summary>
         <ol class="booking-audit__list">${pendingOperations(snapshot.outbox, syncState.busy)}</ol>
+        <button type="button" class="booking-audit__button" data-action="export-pending">未同期操作の控えを保存</button>
       </details>
       <p>${escapeHtml(snapshot.outbox[0]?.lastError || "Googleへの反映を確認できていない操作があります。")}</p>
       <button class="booking-audit__button" type="button" data-action="retry-booking-sync" ${syncState.busy ? "disabled" : ""}>${syncState.busy ? "送信を確認中…" : "未同期操作をまとめて送信"}</button>

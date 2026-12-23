@@ -10,7 +10,7 @@ const RETRY_DELAYS = [1_500, 4_000, 10_000, 30_000, 60_000];
 function safeParse(storage, key, fallback) {
   try {
     const value = JSON.parse(storage?.getItem(key) || "null");
-    return value ?? fallback;
+    return Array.isArray(value) ? value : fallback;
   } catch {
     return fallback;
   }
@@ -18,9 +18,10 @@ function safeParse(storage, key, fallback) {
 
 function safeWrite(storage, key, value) {
   try {
-    storage?.setItem(key, JSON.stringify(value));
+    storage.setItem(key, JSON.stringify(value));
+    return true;
   } catch {
-    // Keep the in-memory copy usable when storage is blocked.
+    return false;
   }
 }
 
@@ -89,10 +90,13 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
     this.coverage = safeParse(storage, this.coverageKey, []);
     this.outbox = safeParse(storage, this.outboxKey, []);
     this.history = safeParse(storage, this.historyKey, []);
+    this.queueSnapshot = JSON.stringify(this.outbox);
     this.listeners = new Set();
     this.syncing = false;
     this.retryTimer = null;
     this.refreshes = new Map();
+    this.requestNumber = 0;
+    this.writeRevision = 0;
 
     this.migrateLegacyCache();
     queueMicrotask(() => this.syncNow());
@@ -114,11 +118,30 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
     this.persist();
   }
 
+  queueUnchanged() {
+    try {
+      const raw = this.storage.getItem(this.outboxKey);
+      const saved = raw === null ? [] : JSON.parse(raw);
+      return Array.isArray(saved) && JSON.stringify(saved) === this.queueSnapshot;
+    } catch {
+      return false;
+    }
+  }
+
   persist() {
-    safeWrite(this.storage, this.recordsKey, this.records);
-    safeWrite(this.storage, this.coverageKey, this.coverage);
-    safeWrite(this.storage, this.outboxKey, this.outbox);
-    safeWrite(this.storage, this.historyKey, this.history.slice(0, MAX_HISTORY));
+    if (this.staging) return;
+    if (this.storage && !this.queueUnchanged()) {
+      this.storageError = true;
+      return;
+    }
+    const saved = [
+      safeWrite(this.storage, this.outboxKey, this.outbox),
+      safeWrite(this.storage, this.recordsKey, this.records),
+      safeWrite(this.storage, this.coverageKey, this.coverage),
+      safeWrite(this.storage, this.historyKey, this.history.slice(0, MAX_HISTORY))
+    ];
+    if (saved[0]) this.queueSnapshot = JSON.stringify(this.outbox);
+    this.storageError = saved.includes(false);
   }
 
   onSyncFailure(listener) {
@@ -132,14 +155,19 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
     });
   }
 
-  getCachedEvents(startDate, endDate) {
+  lastFetch(startDate, endDate) {
     const covering = this.coverage
       .filter((item) => item.startDate <= startDate && item.endDate >= endDate)
       .sort((a, b) => b.fetchedAt - a.fetchedAt)[0];
+    return covering?.fetchedAt || 0;
+  }
+
+  getCachedEvents(startDate, endDate) {
+    const fetchedAt = this.lastFetch(startDate, endDate);
     return {
       events: sortEvents(this.records.filter((event) => inRange(event, startDate, endDate))),
-      fetchedAt: covering?.fetchedAt || 0,
-      isFresh: Boolean(covering && this.now() - covering.fetchedAt < this.ttlMs)
+      fetchedAt,
+      isFresh: Boolean(fetchedAt && this.now() - fetchedAt < this.ttlMs)
     };
   }
 
@@ -166,8 +194,18 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
   async refreshEvents(startDate, endDate) {
     const key = `${startDate}:${endDate}`;
     if (this.refreshes.has(key)) return this.refreshes.get(key);
+    const revision = this.writeRevision;
+    const requestNumber = ++this.requestNumber;
     const request = this.source.listEvents(startDate, endDate)
       .then((serverEvents) => {
+        // A read started before a confirmed mutation must not undo it.
+        const newerRead = this.receivedRanges?.some(range =>
+          range.number > requestNumber && range.startDate <= endDate && range.endDate >= startDate);
+        if (revision !== this.writeRevision || newerRead) {
+          return this.getCachedEvents(startDate, endDate).events;
+        }
+        this.receivedRanges = [{ startDate, endDate, number:requestNumber },
+          ...(this.receivedRanges || []).slice(0, MAX_COVERAGE - 1)];
         const lockedIds = new Set(
           this.outbox
             .filter((op) => op.kind === "update" || op.kind === "delete")
@@ -237,6 +275,7 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
       source: getOperatorProfile()?.name || "未設定端末",
       id: current.id,
       customerName: current.customerName,
+      trainerId: current.trainerId, type: current.type, duration: current.duration,
       trainerName: trainerName(current.trainerId),
       startAt: current.startAt,
       endAt: current.endAt,
@@ -393,9 +432,9 @@ export class LocalFirstCalendarRepository extends CalendarRepository {
     this.retryTimer = setTimeout(() => this.syncNow(), RETRY_DELAYS[index]);
   }
 
-  async syncOperation(op) {
+  async syncOperation(op, recovered = null) {
     if (op.kind === "create") {
-      const serverEvent = await this.source.createEvent(op.input, { mutationId: op.id });
+      const serverEvent = recovered || await this.source.createEvent(op.input, { mutationId: op.id });
       const oldId = op.targetId;
       const later = this.outbox.filter((item) => item !== op && item.targetId === oldId);
       this.rewriteTargetId(oldId, serverEvent.id);
