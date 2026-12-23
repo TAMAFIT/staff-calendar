@@ -101,3 +101,40 @@ test("overlapping Google time with a different ID is flagged without merging IDs
   assert.equal(result[0].kind,"missing");
   assert.equal(result[0].overlaps.length,1);
 });
+
+function renderQueue(t, queue, options) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage({
+    "tamafit_staff_calendar_local_first_v1:outbox": JSON.stringify(queue)
+  }) });
+  return renderBookingAuditPanel(options);
+}
+
+test("details show each pending operation in order without sending or editing it", (t) => {
+  const html = renderQueue(t, [
+    {kind:"create", input:local("a","新規<例>"), needsReview:true, lastError:"<script>", lastAttemptAt:Date.UTC(2026,11,22,23,5)},
+    {kind:"update", before:local("a","変更元"), input:{customerName:"変更先"}, attempts:1, lastError:"通信失敗"},
+    {kind:"delete", before:local("b","削除対象")}
+  ]);
+  assert.match(html, /<details[^>]*>\s*<summary><strong>この端末の未同期操作：3件/);
+  assert.doesNotMatch(html, /<details[^>]*open|<script>/);
+  assert.match(html, /新規予約.*要確認.*新規&lt;例&gt;.*大林.*最終試行：.*8:05.*&lt;script&gt;.*予約変更.*再送待ち.*変更元.*変更後.*16:00〜17:00.*変更先.*通信失敗.*予約削除.*Google反映未確認.*削除対象/s);
+  assert.equal((html.match(/data-action="retry-booking-sync"/g) || []).length, 1);
+});
+
+test("expanded queue tolerates missing booking fields and invalid attempt times", (t) => {
+  const html = renderQueue(t, [{kind:"delete", lastAttemptAt:"bad"}], {expanded:true});
+  assert.match(html, /<details[^>]* open>/);
+  assert.match(html, /予約情報なし/);
+  assert.doesNotMatch(html, /最終試行/);
+});
+
+test("empty queue has no disclosure or retry button", (t) => {
+  const html = renderQueue(t, []);
+  assert.match(html, /未同期操作：0件/);
+  assert.doesNotMatch(html, /<details|retry-booking-sync/);
+});

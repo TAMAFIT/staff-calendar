@@ -144,10 +144,15 @@ function getReturnLocation(fallbackDate = new Date()) {
     || `#/month/${monthRouteValue(fallbackDate)}`;
 }
 
+function auditMarkup() {
+  const expanded = app.querySelector(".booking-audit__operations")?.open;
+  return renderBookingAuditPanel({ syncState: syncPanelState, expanded });
+}
+
 function renderCalendar(config) {
   const cached = repository.getCachedEvents(config.startDate, config.endDate);
   const history = repository.getCachedHistory?.() || [];
-  app.innerHTML = config.render(cached.events, history).replace("</main>", `${renderBookingAuditPanel({ syncState: syncPanelState })}</main>`);
+  app.innerHTML = config.render(cached.events, history).replace("</main>", () => `${auditMarkup()}</main>`);
   if (config.view) saveLastView(config.view);
   syncInstallBanner();
 
@@ -160,7 +165,7 @@ function renderCalendar(config) {
 
 function refreshAuditPanel() {
   const panel = app.querySelector("[data-booking-audit]");
-  if (panel) panel.outerHTML = renderBookingAuditPanel({ syncState: syncPanelState });
+  if (panel) panel.outerHTML = auditMarkup();
 }
 
 function syncHistorySelectionBar() {

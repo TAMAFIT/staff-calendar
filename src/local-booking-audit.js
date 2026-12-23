@@ -127,6 +127,39 @@ function panelResults(results) {
   }).join("");
 }
 
+const attemptTime = new Intl.DateTimeFormat("ja-JP", {
+  timeZone: "Asia/Tokyo", dateStyle: "short", timeStyle: "short"
+});
+
+function bookingSummary(event) {
+  if (!event) return "予約情報なし";
+  const start = String(event.startAt || "");
+  const end = String(event.endAt || "");
+  const date = validDate(event).replaceAll("-", "/");
+  const time = date ? `${date} ${start.slice(11, 16)}` : "日時不明";
+  const until = end.slice(11, 16) ? `〜${end.slice(11, 16)}` : "";
+  const trainer = TRAINERS[event.trainerId] || "担当未指定";
+  return `<strong>${escapeHtml(time + until)}</strong><br>${escapeHtml(event.customerName || "名前なし")} / ${escapeHtml(trainer)}`;
+}
+
+function pendingOperations(outbox) {
+  return outbox.map((entry, index) => {
+    const op = entry || {};
+    const kind = { create: "新規予約", update: "予約変更", delete: "予約削除" }[op.kind];
+    const booking = op.kind === "update" && op.input ? { ...op.before, ...op.input } : op.input;
+    const status = op.needsReview ? "要確認（自動再送停止）"
+      : op.attempts > 0 ? "再送待ち" : "Google反映未確認";
+    const last = op.lastAttemptAt ? new Date(op.lastAttemptAt) : null;
+    return `<li class="booking-audit__item">
+      <strong>${index + 1}. ${escapeHtml(kind || "操作不明")}</strong>　${status}
+      ${op.kind === "update" && op.before ? `<p>変更前　${bookingSummary(op.before)}</p>` : ""}
+      <p>${op.kind === "update" ? "変更後　" : ""}${bookingSummary(op.kind === "delete" ? op.before : booking)}</p>
+      ${last && Number.isFinite(last.getTime()) ? `<p class="booking-audit__muted">最終試行：${attemptTime.format(last)}</p>` : ""}
+      ${op.lastError ? `<p class="booking-audit__pending">エラー：${escapeHtml(op.lastError)}</p>` : ""}
+    </li>`;
+  }).join("");
+}
+
 const STYLES = `<style>
 .booking-audit{margin:24px 0 16px;padding:16px;border:1px solid #d2ded6;border-radius:14px;background:#f7faf8;color:#22352a;font-size:13px;line-height:1.65}
 .booking-audit h2{font-size:16px;margin:0 0 5px}
@@ -134,6 +167,9 @@ const STYLES = `<style>
 .booking-audit__muted{color:#5e6f65}
 .booking-audit__button{margin:11px 0 4px;padding:9px 16px;min-height:42px;border:1px solid #17814a;border-radius:8px;background:#fff;color:#086039;font-size:14px;font-weight:750}
 .booking-audit__button:disabled{opacity:.6}
+.booking-audit__operations summary{cursor:pointer;padding:12px 0;min-height:44px;box-sizing:border-box}
+.booking-audit__operations summary span{font-size:13px;text-decoration:underline}
+.booking-audit__operations[open] .show-details,.booking-audit__operations:not([open]) .hide-details{display:none}
 .booking-audit__list{list-style:none;margin:10px 0;padding:0;display:grid;gap:8px}
 .booking-audit__item{padding:10px;background:white;border:1px solid #e3d4ad;border-left:4px solid #ca8d2c;border-radius:8px;overflow-wrap:anywhere}
 .booking-audit__item strong{font-weight:750}
@@ -145,7 +181,7 @@ const STYLES = `<style>
 .booking-audit__success{font-weight:750;color:#0e6e41}
 </style>`;
 
-export function renderBookingAuditPanel({ syncState = {} } = {}) {
+export function renderBookingAuditPanel({ syncState = {}, expanded = false } = {}) {
   let snapshot;
   try { snapshot = currentSnapshot(); } catch (error) {
     return `<section class="booking-audit" data-booking-audit>${STYLES}<h2>端末とGoogleの予約照合（試験機能）</h2><p class="booking-audit__error">${escapeHtml(error.message || "端末の保存データを読み取れません。")}</p></section>`;
@@ -169,7 +205,10 @@ export function renderBookingAuditPanel({ syncState = {} } = {}) {
     <p class="booking-audit__muted">このスマホに保存されている予約 ${snapshot.records.length} 件をGoogleカレンダーの実データと比較します。他のスタッフのスマホも、それぞれ照合してください。</p>
     <button class="booking-audit__button" type="button" data-action="run-booking-audit" ${state.phase === "checking" ? "disabled" : ""}>Googleと照合する</button>
     ${snapshot.outbox.length ? `<div class="booking-audit__warning" role="status">
-      <strong>この端末の未同期操作：${snapshot.outbox.length}件</strong>
+      <details class="booking-audit__operations" ${expanded ? "open" : ""}>
+        <summary><strong>この端末の未同期操作：${snapshot.outbox.length}件</strong> <span class="show-details">詳細を見る</span><span class="hide-details">閉じる</span></summary>
+        <ol class="booking-audit__list">${pendingOperations(snapshot.outbox)}</ol>
+      </details>
       <p>${escapeHtml(snapshot.outbox[0]?.lastError || "Googleへの反映を確認できていない操作があります。")}</p>
       <button class="booking-audit__button" type="button" data-action="retry-booking-sync" ${syncState.busy ? "disabled" : ""}>${syncState.busy ? "送信を確認中…" : "未同期予約をGoogleへ同期"}</button>
       <p class="booking-audit__muted">先頭から順番に再送します。Googleに同じ担当者・時間帯の予約がある場合は安全のため停止します。</p>
