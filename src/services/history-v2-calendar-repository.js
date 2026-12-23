@@ -271,7 +271,7 @@ export class HistoryV2CalendarRepository extends ResponsiveLocalFirstCalendarRep
         : { event: await this.source.createEvent(op.input, { mutationId: op.id }), history: null };
       const serverEvent = result.event;
       const oldId = op.targetId;
-      const later = this.outbox.slice(1).filter((item) => item.targetId === oldId);
+      const later = this.outbox.filter((item) => item !== op && item.targetId === oldId);
       this.rewriteTargetId(oldId, serverEvent.id);
       const current = this.getEventCached(oldId);
       this.removeRecord(oldId);
@@ -288,7 +288,7 @@ export class HistoryV2CalendarRepository extends ResponsiveLocalFirstCalendarRep
       const result = typeof this.source.updateEventWithHistory === "function"
         ? await this.source.updateEventWithHistory(op.targetId, op.input, { mutationId: op.id })
         : { event: await this.source.updateEvent(op.targetId, op.input, { mutationId: op.id }), history: null };
-      const hasLater = this.outbox.slice(1).some((item) => item.targetId === op.targetId);
+      const hasLater = this.outbox.some((item) => item !== op && item.targetId === op.targetId);
       if (!hasLater) this.upsertRecord({ ...result.event, syncState: undefined });
       this.promoteMutationHistory(op.id, result.history);
       return;

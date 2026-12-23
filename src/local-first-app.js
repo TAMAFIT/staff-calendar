@@ -22,7 +22,7 @@ import {
   toISODate
 } from "./utils/date.js";
 import { escapeHtml } from "./utils/html.js";
-import { renderBookingAuditPanel, runBookingAudit } from "./local-booking-audit.js";
+import { renderBookingAuditPanel, runBookingAudit, operationPrompt } from "./local-booking-audit.js";
 import { renderBookingForm } from "./views/booking-form-view.js";
 import { renderDayView } from "./views/day-view.js";
 import { renderHistoryView } from "./views/history-view.js";
@@ -429,6 +429,38 @@ async function handleAction(button) {
     await runBookingAudit(refreshAuditPanel);
     return;
   }
+  if (action === "send-pending" || action === "discard-pending") {
+    if (syncPanelState.busy) return;
+    const id = button.dataset.op;
+    const discard = action === "discard-pending";
+    try {
+      const op = repository.checkedOperation(id, discard);
+      if (!window.confirm(operationPrompt(op, discard))) return;
+      syncPanelState.busy = true;
+      syncPanelState.message = discard ? "" : "この1件を確認しています…";
+      syncPanelState.warning = false;
+      refreshAuditPanel();
+      if (discard) {
+        repository.discardPending(id);
+        syncPanelState.message = "この端末の操作を1件破棄しました。Google側は変更していません。";
+      } else {
+        const result = await repository.retryPendingOne(id);
+        if (result.succeeded !== 1) {
+          throw new Error(result.reason || (result.status === "offline" ? "オフラインです。接続を確認してください。" : "送信できませんでした。"));
+        }
+        syncPanelState.message = "選んだ1件をGoogleに反映しました。";
+      }
+    } catch (error) {
+      syncPanelState.message = String(error?.message || "処理できませんでした。");
+      syncPanelState.warning = true;
+      window.alert(syncPanelState.message);
+    } finally {
+      syncPanelState.busy = false;
+      refreshAuditPanel();
+    }
+    return;
+  }
+
   if (action === "retry-booking-sync") {
     if (syncPanelState.busy) return;
     syncPanelState.busy = true;
